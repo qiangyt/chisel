@@ -1,7 +1,9 @@
 package tunnel
 
 import (
+	"context"
 	"encoding/gob"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -9,10 +11,11 @@ import (
 	"time"
 
 	"github.com/jpillora/chisel/share/cio"
+	"github.com/jpillora/chisel/share/dialpolicy"
 	"github.com/jpillora/chisel/share/settings"
 )
 
-func (t *Tunnel) handleUDP(l *cio.Logger, rwc io.ReadWriteCloser, hostPort string) error {
+func (t *Tunnel) handleUDP(ctx context.Context, l *cio.Logger, rwc io.ReadWriteCloser, hostPort string, policy *dialpolicy.Policy, plan *dialpolicy.Plan) error {
 	conns := &udpConns{
 		Logger: l,
 		m:      map[string]*udpConn{},
@@ -20,7 +23,10 @@ func (t *Tunnel) handleUDP(l *cio.Logger, rwc io.ReadWriteCloser, hostPort strin
 	defer conns.closeAll()
 	h := &udpHandler{
 		Logger:   l,
+		ctx:      ctx,
 		hostPort: hostPort,
+		policy:   policy,
+		plan:     plan,
 		udpChannel: &udpChannel{
 			r: gob.NewDecoder(rwc),
 			w: gob.NewEncoder(rwc),
@@ -42,7 +48,13 @@ func (t *Tunnel) handleUDP(l *cio.Logger, rwc io.ReadWriteCloser, hostPort strin
 
 type udpHandler struct {
 	*cio.Logger
+	ctx      context.Context
 	hostPort string
+	policy   *dialpolicy.Policy
+	//plan is the dial policy's vetted plan for this channel's target.
+	//A nil plan with non-nil policy means the target was denied and every
+	//datagram is discarded; both nil selects the upstream no-policy path.
+	plan *dialpolicy.Plan
 	*udpChannel
 	*udpConns
 	maxMTU    int
@@ -55,12 +67,23 @@ func (h *udpHandler) handleWrite(p *udpPacket) error {
 	if err := h.r.Decode(&p); err != nil {
 		return err
 	}
+	if h.policy != nil && h.plan == nil {
+		// The initial Plan denied this UDP target. The SSH channel stays
+		// accepted, but datagrams are only decoded and discarded.
+		return nil
+	}
 	//remove idle write-only connections,
 	//making room for new flows to become readable again
 	h.sweepWriteOnly()
 	//dial now, we know we must write
-	conn, exists, err := h.udpConns.dial(p.Src, h.hostPort)
+	conn, exists, err := h.udpConns.dialPlan(h.ctx, p.Src, h.hostPort, h.policy, h.plan)
 	if err != nil {
+		if h.policy != nil {
+			// A policy-enabled flow is attempted after Accept. A refresh or
+			// dial failure drops this packet only; a later packet may retry
+			// on the same SSH channel. DialPlan already logged the denial.
+			return nil
+		}
 		return err
 	}
 	//however, we dont know if we must read...
@@ -89,9 +112,9 @@ func (h *udpHandler) handleWrite(p *udpPacket) error {
 	return nil
 }
 
-//sweepWriteOnly closes and removes write-only connections which have
-//been idle for longer than the read deadline. it runs in the write
-//goroutine (at most once per second) so it cannot race in-flight writes.
+// sweepWriteOnly closes and removes write-only connections which have
+// been idle for longer than the read deadline. it runs in the write
+// goroutine (at most once per second) so it cannot race in-flight writes.
 func (h *udpHandler) sweepWriteOnly() {
 	now := time.Now()
 	if now.Sub(h.lastSweep) < time.Second {
@@ -129,28 +152,70 @@ func (h *udpHandler) handleRead(p *udpPacket, conn *udpConn) {
 	}
 }
 
+var errUDPConnsClosed = errors.New("udp connections closed")
+
 type udpConns struct {
 	*cio.Logger
 	sync.Mutex
-	m map[string]*udpConn
+	m          map[string]*udpConn
+	closed     bool
+	dialPolicy func(context.Context, *dialpolicy.Policy, *dialpolicy.Plan) (net.Conn, error)
 }
 
-func (cs *udpConns) dial(id, addr string) (*udpConn, bool, error) {
+// dialPlan returns the flow connection for the given flow id, dialing
+// on first use. Policy mode refreshes the old literal-IP plan for this new
+// flow, then uses Policy.DialPlan for family filtering, deadline, RemoteAddr
+// verification and logs. No-policy mode preserves net.Dial("udp", addr).
+// The map lock is never held while refreshing or dialing.
+func (cs *udpConns) dialPlan(ctx context.Context, id, addr string, policy *dialpolicy.Policy, plan *dialpolicy.Plan) (*udpConn, bool, error) {
 	cs.Lock()
-	defer cs.Unlock()
-	conn, ok := cs.m[id]
-	if !ok {
-		c, err := net.Dial("udp", addr)
-		if err != nil {
-			return nil, false, err
-		}
-		conn = &udpConn{
-			id:   id,
-			Conn: c, // cnet.MeterConn(cs.Logger.Fork(addr), c),
-		}
-		cs.m[id] = conn
+	if cs.closed {
+		cs.Unlock()
+		return nil, false, errUDPConnsClosed
 	}
-	return conn, ok, nil
+	conn, ok := cs.m[id]
+	cs.Unlock()
+	if ok {
+		return conn, true, nil
+	}
+
+	var c net.Conn
+	var err error
+	if policy == nil {
+		c, err = net.Dial("udp", addr)
+	} else {
+		var fresh *dialpolicy.Plan
+		fresh, err = policy.RefreshPlan(ctx, plan)
+		if err == nil {
+			if cs.dialPolicy != nil {
+				c, err = cs.dialPolicy(ctx, policy, fresh)
+			} else {
+				c, err = policy.DialPlan(ctx, "udp", fresh)
+			}
+		}
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	candidate := &udpConn{
+		id:   id,
+		Conn: c, // cnet.MeterConn(cs.Logger.Fork(addr), c),
+	}
+
+	cs.Lock()
+	if cs.closed {
+		cs.Unlock()
+		c.Close()
+		return nil, false, errUDPConnsClosed
+	}
+	if existing, ok := cs.m[id]; ok {
+		cs.Unlock()
+		c.Close()
+		return existing, true, nil
+	}
+	cs.m[id] = candidate
+	cs.Unlock()
+	return candidate, false, nil
 }
 
 func (cs *udpConns) len() int {
@@ -168,15 +233,20 @@ func (cs *udpConns) remove(id string) {
 
 func (cs *udpConns) closeAll() {
 	cs.Lock()
+	cs.closed = true
+	conns := make([]*udpConn, 0, len(cs.m))
 	for id, conn := range cs.m {
-		conn.Close()
+		conns = append(conns, conn)
 		delete(cs.m, id)
 	}
 	cs.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
-//sweepWriteOnly closes and removes write-only connections
-//whose last write is older than the given time
+// sweepWriteOnly closes and removes write-only connections
+// whose last write is older than the given time
 func (cs *udpConns) sweepWriteOnly(olderThan time.Time) {
 	cs.Lock()
 	defer cs.Unlock()

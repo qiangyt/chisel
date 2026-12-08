@@ -100,7 +100,7 @@ func TestHelpListsEveryFlag(t *testing.T) {
 			"--fingerprint", "--auth", "--keepalive", "--max-retry-count",
 			"--min-retry-interval", "--max-retry-interval", "--proxy",
 			"--tls-skip-verify", "--tls-ca", "--tls-cert", "--tls-key",
-			"--verbose", "--header", "--hostname", "--sni", "--pid",
+			"--dial-allow", "--verbose", "--header", "--hostname", "--sni", "--pid",
 		},
 	}
 	for name, newCmd := range helpCommands(t) {
@@ -207,6 +207,8 @@ func TestClientOptions(t *testing.T) {
 		"--tls-skip-verify",
 		"--tls-key", "key.pem",
 		"--tls-cert", "cert.pem",
+		"--dial-allow", "loopback",
+		"--dial-allow", "10.0.0.0/24:5173",
 		"--pid",
 		"-v",
 		"wss://server.example",
@@ -221,6 +223,9 @@ func TestClientOptions(t *testing.T) {
 	}
 	if want := []string{"3000", "R:2222:localhost:22"}; !reflect.DeepEqual(client.Remotes, want) {
 		t.Fatalf("remotes: got %q, want %q", client.Remotes, want)
+	}
+	if want := []string{"loopback", "10.0.0.0/24:5173"}; !reflect.DeepEqual(client.DialAllow, want) {
+		t.Fatalf("dial-allow: got %q, want %q", client.DialAllow, want)
 	}
 	if want := []string{"Foo: one", "Bar: two"}; !reflect.DeepEqual(client.Header, want) {
 		t.Fatalf("headers: got %q, want %q", client.Header, want)

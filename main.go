@@ -323,6 +323,15 @@ func (o *clientOptions) Run() error {
 	if config.Auth == "" {
 		config.Auth = os.Getenv("AUTH")
 	}
+	//dial policy: fall back to CHISEL_DIAL_ALLOW (comma-separated) when no
+	//--dial-allow flag was given; an explicitly empty value becomes one empty
+	//entry and fails closed at startup (LookupEnv, not settings.Env, to tell
+	//"unset" from "set to empty")
+	if len(config.DialAllow) == 0 {
+		if v, ok := os.LookupEnv("CHISEL_DIAL_ALLOW"); ok {
+			config.DialAllow = strings.Split(v, ",")
+		}
+	}
 	//move hostname onto headers
 	if o.Hostname != "" {
 		config.Headers.Set("Host", o.Hostname)

@@ -12,6 +12,7 @@ Chisel is a fast TCP/UDP tunnel, transported over HTTP, secured via SSH. Single 
 - [Install](#install)
 - [Demo](#demo)
 - [Usage](#usage)
+- [Dial policy](#dial-policy)
 - [Contributing](#contributing)
 - [Changelog](#changelog)
 - [License](#license)
@@ -32,6 +33,8 @@ Chisel is a fast TCP/UDP tunnel, transported over HTTP, secured via SSH. Single 
 - Client connections over stdio which supports `ssh -o ProxyCommand` providing SSH over HTTP
 
 ## Install
+
+> **Fork notice**: this fork adds `--dial-allow`, a client-side target whitelist — see [Dial policy](#dial-policy). **Binaries with the dial policy are published only on [this fork's Releases page](https://github.com/qiangyt/chisel/releases).** The install channels below — upstream `jpillora/chisel` release binaries, the `i.jpillora.com` install script, the `jpillora/chisel` Docker images, the Fedora package and `go install github.com/jpillora/chisel@latest` — are **upstream artifacts and do NOT include the dial policy**.
 
 ### Binaries
 
@@ -357,9 +360,21 @@ $ chisel client --help
     --tls-key, a path to a PEM encoded private key used for client 
     authentication (mutual-TLS).
 
-    --tls-cert, a path to a PEM encoded certificate matching the provided 
-    private key. The certificate must have client authentication 
+    --tls-cert, a path to a PEM encoded certificate matching the provided
+    private key. The certificate must have client authentication
     enabled (mutual-TLS).
+
+    --dial-allow, Restrict the client's outbound connections to a local
+    whitelist of targets. Can be used multiple times; each entry is a
+    keyword (loopback, local or server), an IP address, a bracketed IPv6
+    address or a CIDR block, each optionally suffixed with ":<port>" to
+    restrict to that port only (e.g. 127.0.0.1:5173, [::1]:5173,
+    local:5173, 10.0.0.0/24). Connections to any other target are denied.
+    With this option set, all remotes must be reverse remotes, and stdio
+    remotes and --proxy are rejected. Invalid entries abort the client at
+    startup (fail-closed). The whitelist is fixed at startup and only
+    changes on restart. See the Dial policy section below for the full
+    entry syntax and semantics.
 
     --pid Generate pid file in current working directory
 
@@ -505,6 +520,71 @@ Since WebSockets support is required:
   - Heroku has full support
   - Openshift has full support though connections are only accepted on ports 8443 and 8080
   - Google App Engine standard has **no** support (the flexible environment does)
+
+## Dial policy
+
+This fork adds an optional client-side target whitelist. In reverse-tunnel setups the actual outbound dial happens inside the chisel client process, so a compromised or malicious chisel server could otherwise make your machine connect anywhere it asks. The dial policy restricts every target connection (reverse TCP, SOCKS CONNECT, reverse UDP) to an explicit allowlist of local addresses and optional ports, and denies everything else (fail-closed).
+
+**With no entries configured, behavior is exactly upstream chisel** — the policy only exists when at least one entry is given.
+
+### Configuring
+
+Pass entries with the repeatable `--dial-allow` flag, or via the `CHISEL_DIAL_ALLOW` environment variable (comma-separated). If the flag is given at least once, the environment variable is ignored entirely (flag wins); if neither is set, no policy applies.
+
+Entry syntax:
+
+```
+entry   := base [ ":" port ]
+base    := keyword | ipv4 | ipv6-bracket | ipv4cidr | ipv6cidr
+keyword := "loopback" | "local" | "server"
+port    := decimal, 1-65535 (no service names, no 0)
+```
+
+| Entry | Meaning |
+|---|---|
+| `loopback` | All IPv4/IPv6 loopback addresses (127/8 and ::1), any port |
+| `local` | `loopback` plus this machine's interface addresses, any port |
+| `server` | All IPs the `--server` host resolves to at startup, any port |
+| `10.0.0.5`, `10.0.0.0/24`, `[::1]`, `fe80::/10` | A specific IP or CIDR block, any port |
+| `127.0.0.1:5173`, `10.0.0.0/24:5173`, `[::1]:5173`, `local:5173` | The same, narrowed to one port |
+
+IPv6 entries with a port must bracket the address (`[::1]:5173`). A **bare IPv6 literal is always a full address entry** — `::1:5173` parses as the IPv6 address `::5173` (all ports), *not* as `::1` on port 5173.
+
+### Semantics
+
+- **Fail-closed**: unresolvable targets, disallowed addresses, port mismatches and any lookup failure deny the connection — zero bytes ever reach the target. Invalid configuration (bad entry syntax, empty value) aborts the client at startup with a non-zero exit.
+- While the policy is active, **all remotes must be reverse remotes**; stdio remotes and `--proxy` are rejected at startup (their connections bypass the client-side dial path).
+- **Ports must be numeric.** Upstream accepts service names (`mydb:5432` style hosts); the policy does not — a target whose port is not 1-65535 decimal is denied.
+- **IPv6 zones are denied** (`fe80::1%eth0` as an entry is a startup error; a zone-carrying target is refused at connect time) because their meaning depends on the local interface. The `local` keyword itself never grants link-local addresses, so they stay unreachable unless listed explicitly.
+- **`local` is a startup snapshot, re-checked on every connection and only ever shrinking**: entries are matched against the *intersection* of the startup interface addresses and the current ones. An address that appears later (new network, new interface) is not allowed until restart; an address that disappears loses authorization immediately.
+- The whitelist is fixed at startup; changing it requires a client restart. The policy never travels over the wire — the server cannot read or push it.
+
+### Examples
+
+```sh
+# kailash-style: allow everything on this machine, plus one LAN subnet on port 5173 only
+CHISEL_DIAL_ALLOW="local,10.0.0.0/24:5173" chisel client https://chisel.example.com R:0.0.0.0:1080:socks
+
+# flag form, narrowed to loopback on one port (flag entries override the env entirely)
+chisel client --dial-allow loopback:5173 https://chisel.example.com R:0.0.0.0:1080:socks
+```
+
+### Releases
+
+Fork binaries are published on the [fork releases page](https://github.com/qiangyt/chisel/releases): six artifacts (`chisel_{linux,darwin,windows}_{amd64,arm64}[.exe]`) plus `SHA256SUMS.txt`, built reproducibly by `scripts/build-all.sh` with Go 1.27.1.
+
+```sh
+curl -fLO https://github.com/qiangyt/chisel/releases/download/v1.12.0-wx.N/chisel_linux_amd64
+curl -fLO https://github.com/qiangyt/chisel/releases/download/v1.12.0-wx.N/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt   # the downloaded artifact must report OK
+chmod +x chisel_linux_amd64   # downloads do not carry the exec bit on Unix
+```
+
+macOS: `sha256sum` is GNU coreutils; macOS ships `shasum` instead — run `shasum -a 256 -c SHA256SUMS.txt --ignore-missing` (equivalent, built in), or `brew install coreutils` to get the exact `sha256sum` command above.
+
+Signature status (macOS downloads): `chisel_darwin_arm64` carries the Go linker's automatic **ad hoc** signature — there is **no Developer ID signature and no Apple notarization**; Gatekeeper may require a right-click → Open on first run. `chisel_darwin_amd64` is **unsigned** (macOS does not require a signature for amd64). The SHA-256 check above proves byte integrity only; it is not Apple identity verification.
+
+The `Release` workflow that produces these artifacts must live on the **default branch (master)** to be triggerable — GitHub only serves manual dispatch from the default branch. Master carries the **cleaned workflow set**: the inherited auto-publish paths (`promote.yml`, `.github/goreleaser.yml`, `.github/ko-base.Dockerfile`, and the tag trigger + release job in `ci.yml`) are deleted there, leaving CI (tests only) plus this manual `Release` workflow — see the migration checklist in the design doc §7.4. The dial-policy implementation ships via the `v1.12.0-wx.N` release tags built from the `wx/v1.12.0` branch. To cut a release: push the tag, then run the `Release` workflow on master with the tag as input. Same-version reruns never overwrite existing assets — cut a new `wx.N` instead.
 
 ## Contributing
 

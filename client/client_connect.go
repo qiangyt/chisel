@@ -133,7 +133,10 @@ func (c *Client) connectionOnce(ctx context.Context) (connected bool, err error)
 		return false, err
 	}
 	if len(configerr) > 0 {
-		return false, errors.New(string(configerr))
+		//the reject payload is fully server-controlled — a malicious server
+		//can reflect the client's auth password in it, so it is never logged
+		//or echoed anywhere (design §6 4.8)
+		return false, errors.New("server rejected client config")
 	}
 	c.Infof("Connected (Latency %s)", time.Since(t0))
 	//connected, handover ssh connection for tunnel to use, and block

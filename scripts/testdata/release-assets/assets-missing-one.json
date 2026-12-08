@@ -1,0 +1,39 @@
+{
+  "assets": [
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 524,
+      "state": "uploaded"
+    },
+    {
+      "name": "chisel_darwin_amd64",
+      "size": 10805248,
+      "state": "uploaded"
+    },
+    {
+      "name": "chisel_darwin_arm64",
+      "size": 11115746,
+      "state": "uploaded"
+    },
+    {
+      "name": "chisel_linux_amd64",
+      "size": 11054400,
+      "state": "uploaded"
+    },
+    {
+      "name": "chisel_windows_amd64.exe",
+      "size": 12032512,
+      "state": "uploaded"
+    },
+    {
+      "name": "chisel_windows_arm64.exe",
+      "size": 10981888,
+      "state": "uploaded"
+    }
+  ],
+  "assetsUrl": "https://api.github.com/repos/qiangyt/chisel/releases/1/assets",
+  "author": {
+    "login": "release-bot"
+  },
+  "tagName": "v1.12.0-wx.1"
+}

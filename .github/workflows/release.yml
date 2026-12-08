@@ -1,0 +1,244 @@
+# Fork release workflow (manual dispatch only).
+#
+# MUST live on the default branch (master) to be triggerable — GitHub only
+# serves workflow_dispatch from the default branch. Master therefore carries
+# upstream master plus this single workflow file; it does not carry the
+# dial-policy implementation (that ships via the release tags built from the
+# wx/v1.12.0 branch). Until the migration lands, this file sits on wx/v1.12.0
+# for review only. See README "Releases".
+#
+# Lifecycle: push tag v1.12.0-wx.N -> run this workflow with the tag as input.
+# It builds from a clean checkout of the tag, runs the full gate (vet, tests,
+# race), builds and verifies the six artifacts + SHA256SUMS.txt, then:
+#   create the GitHub Release as a DRAFT (--verify-tag) -> upload the seven
+#   assets -> assert the remote asset set is exactly the expected seven
+#   (count + names) -> publish (draft=false) -> re-download all seven assets
+#   from their public URLs, byte-compare SHA256SUMS.txt against the built
+#   copy FIRST, then verify the six binaries against it.
+# Draft-first keeps a half-verified release invisible: nothing is public
+# until the remote asset set matches the local build. An existing release
+# under the same tag is never modified — cut a new wx.N instead.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (form: v1.12.0-wx.N)'
+        required: true
+        type: string
+
+# The tag input enters an env first and everything below reads only $TAG,
+# so the regex check in the first step is the single gate that keeps branch
+# names and commit SHAs out of the release pipeline.
+env:
+  TAG: ${{ github.event.inputs.tag }}
+  # Toolchain directives in go.mod are not a version lock; GOTOOLCHAIN=local
+  # makes the pinned setup-go toolchain authoritative and refuses downloads.
+  GOTOOLCHAIN: local
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag
+        run: |
+          if [[ ! "$TAG" =~ ^v1\.12\.(0|[1-9][0-9]*)-wx\.[1-9][0-9]*$ ]]; then
+            echo "ERROR: TAG '$TAG' does not match ^v1\\.12\\.(0|[1-9][0-9]*)-wx\\.[1-9][0-9]*\$"
+            echo "(N starts at 1; leading zeros rejected; branch names and commit SHAs are rejected)"
+            exit 1
+          fi
+          echo "TAG=$TAG"
+
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Assert HEAD is exactly at the tag and the tree is clean
+        run: |
+          tag_commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [[ "$tag_commit" != "$head_commit" ]]; then
+            echo "ERROR: HEAD $head_commit != tag $TAG commit $tag_commit"
+            exit 1
+          fi
+          got="$(git describe --exact-match --tags HEAD)"
+          if [[ "$got" != "$TAG" ]]; then
+            echo "ERROR: git describe --exact-match --tags HEAD returned '$got', want '$TAG'"
+            exit 1
+          fi
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "ERROR: checkout of $TAG is not clean:"
+            git status --porcelain
+            exit 1
+          fi
+          echo "HEAD=$head_commit is exactly at $TAG, tree clean"
+
+      - name: Set up Go 1.27.1
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.1'
+
+      - name: Assert Go toolchain is exactly go1.27.1
+        run: |
+          v="$(go env GOVERSION)"
+          echo "go env GOVERSION=$v"
+          if [[ "$v" != "go1.27.1" ]]; then
+            echo "ERROR: want go1.27.1, got $v (GOTOOLCHAIN=$GOTOOLCHAIN)"
+            exit 1
+          fi
+
+      - name: Download and verify modules
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: |
+          export CGO_ENABLED=1
+          go test ./...
+
+      - name: Race test
+        run: |
+          export CGO_ENABLED=1
+          go test -race ./...
+
+      - name: Build release artifacts
+        run: scripts/build-all.sh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: dist
+          path: dist
+
+      # The release job needs scripts/release-assets-check.sh; check out the
+      # tag without keeping any credentials in git config.
+      - name: Checkout tag (for asset-set check script)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Re-verify checksums after artifact transfer
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+
+      # Two explicit lists: the GitHub release carries SEVEN assets (six
+      # binaries + SHA256SUMS.txt); SHA256SUMS.txt itself checksums only the
+      # SIX chisel_* binaries and does not list itself. There is no
+      # "SHA256SUMS order" relationship between the two lists.
+      - name: Assert local asset set and fail if the release already exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/release-assets-check.sh - dist
+          if gh release view "$TAG" --json assets > /dev/null 2>&1; then
+            echo "ERROR: release $TAG already exists; this workflow never uploads into an existing release."
+            echo "Manual remediation (pick one):"
+            echo "  1. delete the release first (gh release delete $TAG --yes) and rerun this workflow, or"
+            echo "  2. cut a new tag v1.12.0-wx.<N+1> and release that instead."
+            exit 1
+          fi
+          echo "No existing release for $TAG; local dist set is exactly the seven expected files"
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --verify-tag \
+            --draft \
+            --title "$TAG" \
+            --notes "chisel fork release $TAG. Binaries are built and verified by scripts/build-all.sh; download the six artifacts plus SHA256SUMS.txt and verify with \`sha256sum -c SHA256SUMS.txt\`. See the README 'Dial policy' section for fork-specific behavior."
+          echo "Draft release $TAG created (invisible to the public until published)"
+
+      - name: Upload the seven assets into the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" dist/*
+          echo "Uploaded dist/* into draft $TAG"
+
+      - name: Assert remote asset set is exactly the expected seven
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json assets > release-assets.json
+          scripts/release-assets-check.sh release-assets.json dist
+
+      - name: Publish (draft -> public)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false
+          echo "Release $TAG is now public"
+
+      # Final gate: the seven published public URLs must serve exactly the
+      # verified bytes, fetched into an empty directory like a real consumer.
+      # The downloaded SHA256SUMS.txt is byte-compared against the built copy
+      # BEFORE it is used for anything, so a tampered or reordered checksum
+      # file cannot sneak past `sha256sum -c`.
+      - name: Re-download all published assets from public URLs and verify
+        run: |
+          set -euo pipefail
+          base="https://github.com/${GH_REPO}/releases/download/${TAG}"
+          assets=(
+            chisel_darwin_amd64
+            chisel_darwin_arm64
+            chisel_linux_amd64
+            chisel_linux_arm64
+            chisel_windows_amd64.exe
+            chisel_windows_arm64.exe
+            SHA256SUMS.txt
+          )
+          workspace="$GITHUB_WORKSPACE"
+          dir="$(mktemp -d)"
+          cd "$dir"
+          for f in "${assets[@]}"; do
+            curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$f" "$base/$f"
+          done
+          if ! cmp "$workspace/dist/SHA256SUMS.txt" SHA256SUMS.txt; then
+            echo "ERROR: public SHA256SUMS.txt differs from the built copy; the seven URLs are NOT the verified bytes."
+            echo "Manual remediation: investigate the release $TAG assets (gh release view $TAG),"
+            echo "delete the release (gh release delete $TAG --yes) if any asset is untrustworthy, and"
+            echo "rerun this workflow or cut a new v1.12.0-wx.<N+1>."
+            exit 1
+          fi
+          sha256sum -c "$workspace/dist/SHA256SUMS.txt"
+          echo "OK: all seven public asset URLs serve checksum-verified bytes"

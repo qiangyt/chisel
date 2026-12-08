@@ -13,6 +13,7 @@ import (
 	"github.com/armon/go-socks5"
 	"github.com/jpillora/chisel/share/cio"
 	"github.com/jpillora/chisel/share/cnet"
+	"github.com/jpillora/chisel/share/dialpolicy"
 	"github.com/jpillora/chisel/share/settings"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sync/errgroup"
@@ -28,6 +29,9 @@ type Config struct {
 	//ACL optionally checks if a given address (host:port) is allowed.
 	//When set, outbound connections are denied if this returns false.
 	ACL func(addr string) bool
+	//DialPolicy is the dial whitelist policy: set on the client side only,
+	//always nil on the server side.
+	DialPolicy *dialpolicy.Policy
 }
 
 //Tunnel represents an SSH tunnel with proxy capabilities.

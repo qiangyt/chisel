@@ -1,0 +1,8 @@
+{
+  "assets": [],
+  "assetsUrl": "https://api.github.com/repos/qiangyt/chisel/releases/1/assets",
+  "author": {
+    "login": "release-bot"
+  },
+  "tagName": "v1.12.0-wx.1"
+}
