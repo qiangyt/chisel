@@ -134,22 +134,23 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: dist
-          path: dist
-
       # The release job needs scripts/release-assets-check.sh; check out the
-      # tag without keeping any credentials in git config. This runs BEFORE
-      # the artifact download: checkout's clean (`git clean -ffdx`) deletes
-      # untracked and ignored files, which would wipe the downloaded dist/.
+      # tag without keeping any credentials in git config. This MUST run
+      # before the artifact download: checkout wipes the workspace
+      # ("Deleting the contents of ..."), which would destroy dist/ if it
+      # ran after the download (real CI failure, run 48109576735).
       - name: Checkout tag (for asset-set check script)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
           fetch-depth: 1
+
+      - name: Download artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: dist
+          path: dist
 
       - name: Re-verify checksums after artifact transfer
         run: |
