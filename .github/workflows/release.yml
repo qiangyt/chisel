@@ -141,7 +141,9 @@ jobs:
           path: dist
 
       # The release job needs scripts/release-assets-check.sh; check out the
-      # tag without keeping any credentials in git config.
+      # tag without keeping any credentials in git config. This runs BEFORE
+      # the artifact download: checkout's clean (`git clean -ffdx`) deletes
+      # untracked and ignored files, which would wipe the downloaded dist/.
       - name: Checkout tag (for asset-set check script)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
