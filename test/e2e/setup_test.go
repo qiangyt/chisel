@@ -161,15 +161,39 @@ func post(url, body string) (string, error) {
 	return string(b), nil
 }
 
+// availablePort returns a TCP port on 127.0.0.1 that is currently free to
+// bind — even by a wildcard listener. Between closing the :0 listener and
+// the port's actual use, the port can be stolen: the OS hands ephemeral
+// source ports out of the same range (leftover connections from a previous
+// test hold theirs until teardown completes), and another test's listener
+// may win the race. A plain close-and-return leaves that window as wide as
+// the caller's whole setup, which failed a real CI run
+// ("Client cannot listen on 39487=>42351"). So each candidate is
+// immediately re-bound with a wildcard listener — the exact shape CanListen
+// and the real tunnel listener use — and any port that fails the probe is
+// skipped, up to a bounded number of attempts.
 func availablePort() string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		log.Panic(err)
+	const attempts = 50
+	for i := 0; i < attempts; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			log.Panic(err)
+		}
+		_, port, err := net.SplitHostPort(l.Addr().String())
+		if err != nil {
+			l.Close()
+			log.Panic(err)
+		}
+		l.Close()
+		probe, err := net.Listen("tcp", "0.0.0.0:"+port)
+		if err != nil {
+			//port already taken by a leftover connection or a racing
+			//listener: skip it and pick another
+			continue
+		}
+		probe.Close()
+		return port
 	}
-	l.Close()
-	_, port, err := net.SplitHostPort(l.Addr().String())
-	if err != nil {
-		log.Panic(err)
-	}
-	return port
+	log.Panicf("availablePort: no wildcard-bindable port found after %d attempts", attempts)
+	return ""
 }

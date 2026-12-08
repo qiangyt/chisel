@@ -271,6 +271,7 @@ SOCKS 补充：BIND/ASSOCIATE → `ruleFailure`（上游默认 PermitAll 但实�
 | 22 | 长寿命 UDP channel 每 flow 用 `RefreshPlan` 刷新计划：只复用旧计划已授权的字面 IP（不做 DNS）、按当前策略与当前接口集合重过滤、生成全新每-flow deadline——防「local 撤回后旧计划仍放行」的过期授权，也防旧预算耗尽后长 channel 进入永久拒绝的死状态 | 运行期实测（过期授权 + 死模式） |
 | 23 | mapped-unspecified（`::ffff:0.0.0.0`）先归一化再检查（zone 拒绝 → Unmap → unspecified 拒绝的固定顺序）——它在 Unmap 前不是未指定地址，不先 Unmap 会漏检；条目/server 展开/目标字面量/DNS 结果/计划候选五处入口一致执行 | 安全审查（normalize 顺序回归） |
 | 24 | 日志防凭证反射升级（决策 20 的 `%q` 转义不够）：server 在 auth 期学到客户端密码后可经 channel 目标/SOCKS FQDN/config 拒绝包把它反射进日志（独立复现 4 例：R1 deny 行带原始目标、R2 config 拒绝 payload 伪造多行日志、R3 go-socks5 "blocked by rules" 错误携裸换行 FQDN、R4 Failed-to-dial 行带原始 hostPort）。修法：① `dialpolicy.SafeTarget`（IP 原样 / hostname=进程随机 HMAC 前 8 hex / 失败回退全转义）替换 deny/allow 与 tunnel dial-policy 行的 `%q` 原文渲染；② cio logger `SetRedact` 全局脱敏层（密码→`[redacted]`、裸 `\r`/`\n`→字面转义，Fork 继承脱敏与输出目的地，未注册=上游原行为），client 启动注册 auth/proxy 密码；③ config 拒绝 payload 永不进日志（固定文案）；④ tunnel Close 错误文本策略模式 `%q` 转义 | 安全审查（日志脱敏，2026-12-08 独立复审） |
+| 25 | e2e 端口分配器 `availablePort` 加通配绑定探针+重试（上限 50 次）：上游"监听 :0→关闭→返回"的 TOCTOU 在真实 CI 上失败（`Client cannot listen on 39487=>42351`，上游 1.12-review-tasks 自记的已知缺陷）；探针与 `CanListen`/真实监听同形（`0.0.0.0:port`），被残留连接占用的端口直接跳过 | Release workflow 首跑实测失败 + 上游自记缺陷 |
 
 ## 13. 许可
 

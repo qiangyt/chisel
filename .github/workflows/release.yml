@@ -107,7 +107,7 @@ jobs:
       - name: Test
         run: |
           export CGO_ENABLED=1
-          go test ./...
+          go test -v ./...
 
       - name: Race test
         run: |
