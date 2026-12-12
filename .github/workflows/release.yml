@@ -245,3 +245,11 @@ jobs:
           fi
           sha256sum -c "$workspace/dist/SHA256SUMS.txt"
           echo "OK: all seven public asset URLs serve checksum-verified bytes"
+
+      # hatchet 惯例：发布成功后打印下游人工同步清单（本 workflow 不代改下游仓库）。
+      # 升级动作本身在 kailash 仓由 update-deps.py 的 chisel-fork 项承载。
+      - name: Downstream sync reminder
+        run: |
+          echo "Release ${TAG} published. Manual downstream sync:"
+          echo "  - kailash repo: CHISEL_VERSION + sha256 pins in build-image.py and"
+          echo "    scripts/oss-release.py — run: venv/bin/python update-deps.py --apply chisel-fork=${TAG}"
